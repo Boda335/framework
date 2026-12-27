@@ -1,0 +1,246 @@
+export class TMDBService {
+    cache;
+    baseUrl = 'https://api.themoviedb.org/3';
+    apiKey;
+    cacheTTL;
+    constructor(apiKey, cache, cacheTTL = 86400 // 24 hours default
+    ) {
+        this.cache = cache;
+        if (!apiKey || apiKey === 'your_tmdb_api_key_here') {
+            throw new Error('TMDB_API_KEY is not configured. Get one at https://www.themoviedb.org/settings/api');
+        }
+        this.apiKey = apiKey;
+        this.cacheTTL = cacheTTL;
+    }
+    /**
+     * Validate a movie exists and has been released
+     */
+    async validateMovie(tmdbId) {
+        const cacheKey = `tmdb:movie:${tmdbId}`;
+        // Check cache first
+        const cached = await this.cache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+        try {
+            const response = await fetch(`${this.baseUrl}/movie/${tmdbId}?api_key=${this.apiKey}`);
+            const movie = (await response.json());
+            const releaseDate = new Date(movie.release_date);
+            const now = new Date();
+            const released = releaseDate <= now && movie.status === 'Released';
+            const result = {
+                exists: true,
+                released,
+                releaseDate: movie.release_date,
+                title: movie.title,
+                message: released ? undefined : `Movie "${movie.title}" has not been released yet (release date: ${movie.release_date})`,
+            };
+            // Cache the result
+            await this.cache.set(cacheKey, result, this.cacheTTL);
+            return result;
+        }
+        catch (error) {
+            if (error instanceof Response && error.status === 404) {
+                const result = {
+                    exists: false,
+                    released: false,
+                    message: `Movie with TMDB ID ${tmdbId} does not exist`,
+                };
+                // Cache 404s for shorter time (1 hour)
+                await this.cache.set(cacheKey, result, 3600);
+                return result;
+            }
+            console.error('[TMDBService] Error validating movie:', error);
+            throw error;
+        }
+    }
+    /**
+     * Validate a TV show exists and has aired
+     */
+    async validateTV(tmdbId) {
+        const cacheKey = `tmdb:tv:${tmdbId}`;
+        // Check cache first
+        const cached = await this.cache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+        try {
+            const response = await fetch(`${this.baseUrl}/tv/${tmdbId}?api_key=${this.apiKey}`);
+            const tv = (await response.json());
+            const firstAirDate = new Date(tv.first_air_date);
+            const now = new Date();
+            const aired = firstAirDate <= now;
+            const result = {
+                exists: true,
+                released: aired,
+                releaseDate: tv.first_air_date,
+                title: tv.name,
+                message: aired ? undefined : `TV show "${tv.name}" has not aired yet (first air date: ${tv.first_air_date})`,
+            };
+            // Cache the result
+            await this.cache.set(cacheKey, result, this.cacheTTL);
+            return result;
+        }
+        catch (error) {
+            if (error instanceof Response && error.status === 404) {
+                const result = {
+                    exists: false,
+                    released: false,
+                    message: `TV show with TMDB ID ${tmdbId} does not exist`,
+                };
+                // Cache 404s for shorter time (1 hour)
+                await this.cache.set(cacheKey, result, 3600);
+                return result;
+            }
+            console.error('[TMDBService] Error validating TV show:', error);
+            throw error;
+        }
+    }
+    /**
+     * Validate a specific TV episode exists and has aired
+     */
+    async validateTVEpisode(tmdbId, season, episode) {
+        const cacheKey = `tmdb:tv:${tmdbId}:s${season}:e${episode}`;
+        // Check cache first
+        const cached = await this.cache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+        try {
+            // First validate the TV show exists
+            const tvResult = await this.validateTV(tmdbId);
+            if (!tvResult.exists || !tvResult.released) {
+                return tvResult;
+            }
+            // Get season details
+            const response = await fetch(`${this.baseUrl}/tv/${tmdbId}/season/${season}?api_key=${this.apiKey}`);
+            const seasonData = (await response.json());
+            const episodeData = seasonData.episodes.find((ep) => ep.episode_number === episode);
+            if (!episodeData) {
+                const result = {
+                    exists: false,
+                    released: false,
+                    message: `Episode ${episode} does not exist in season ${season}`,
+                };
+                // Cache for 1 hour
+                await this.cache.set(cacheKey, result, 3600);
+                return result;
+            }
+            // Check if episode has aired
+            if (!episodeData.air_date) {
+                const result = {
+                    exists: true,
+                    released: false,
+                    title: episodeData.name ?? '',
+                    message: `Episode "${episodeData.name}" (S${season}E${episode}) does not have an air date yet`,
+                };
+                // Cache for 1 hour (might get updated soon)
+                await this.cache.set(cacheKey, result, 3600);
+                return result;
+            }
+            const airDate = new Date(episodeData.air_date);
+            const now = new Date();
+            const aired = airDate <= now;
+            const result = {
+                exists: true,
+                released: aired,
+                releaseDate: episodeData.air_date,
+                title: episodeData.name,
+                message: aired ? undefined : `Episode "${episodeData.name}" (S${season}E${episode}) has not aired yet (air date: ${episodeData.air_date})`,
+            };
+            // Cache the result
+            await this.cache.set(cacheKey, result, this.cacheTTL);
+            return result;
+        }
+        catch (error) {
+            if (error instanceof Response && error.status === 404) {
+                const result = {
+                    exists: false,
+                    released: false,
+                    message: `Season ${season} does not exist for TV show ${tmdbId}`,
+                };
+                // Cache 404s for 1 hour
+                await this.cache.set(cacheKey, result, 3600);
+                return result;
+            }
+            console.error('[TMDBService] Error validating episode:', error);
+            throw error;
+        }
+    }
+    /**
+     * Get media object for provider
+     */
+    async getMediaObject(type, tmdbId, season, episode) {
+        if (type === 'movie') {
+            const validation = await this.validateMovie(tmdbId);
+            return {
+                type: 'movie',
+                tmdbId,
+                imdbId: (await this.getImdbId(tmdbId, 'movie')) || '',
+                title: validation.title ?? '',
+                releaseYear: validation.releaseDate ? new Date(validation.releaseDate).getFullYear().toString() : '',
+            };
+        }
+        else {
+            const validation = await this.validateTVEpisode(tmdbId, season, episode);
+            return {
+                type: 'tv',
+                tmdbId,
+                imdbId: (await this.getImdbId(tmdbId, 'tv')) || '',
+                s: season,
+                e: episode,
+                releaseYear: validation.releaseDate ? new Date(validation.releaseDate).getFullYear().toString() : '',
+                title: validation.title ?? '',
+            };
+        }
+    }
+    /**
+     * Get IMDB ID if available (cached)
+     */
+    async getImdbId(tmdbId, type) {
+        const cacheKey = `tmdb:imdb:${type}:${tmdbId}`;
+        const cached = await this.cache.get(cacheKey);
+        if (cached)
+            return cached;
+        try {
+            const endpoint = type === 'movie' ? 'movie' : 'tv';
+            const response = await fetch(`${this.baseUrl}/${endpoint}/${tmdbId}/external_ids?api_key=${this.apiKey}`);
+            const data = (await response.json());
+            const imdbId = data.imdb_id || undefined;
+            if (imdbId) {
+                await this.cache.set(cacheKey, imdbId, this.cacheTTL);
+            }
+            return imdbId;
+        }
+        catch (error) {
+            console.error('[TMDBService] Failed to get IMDB ID:', error);
+            return undefined;
+        }
+    }
+    /**
+     * Find a TMDB ID from an IMDb ID using the TMDB /find endpoint.
+     */
+    async findTmdbIdByImdbId(imdbId, type) {
+        const cacheKey = `tmdb:find:${type}:${imdbId}`;
+        const cached = await this.cache.get(cacheKey);
+        if (cached)
+            return cached;
+        try {
+            const response = await fetch(`${this.baseUrl}/find/${imdbId}?api_key=${this.apiKey}&external_source=imdb_id`);
+            const data = (await response.json());
+            const results = type === 'movie' ? data.movie_results : data.tv_results;
+            if (!results || results.length === 0) {
+                await this.cache.set(cacheKey, '', 3600);
+                return undefined;
+            }
+            const tmdbId = String(results[0].id);
+            await this.cache.set(cacheKey, tmdbId, this.cacheTTL);
+            return tmdbId;
+        }
+        catch (error) {
+            console.error('[TMDBService] Failed to find TMDB ID by IMDb ID:', error);
+            return undefined;
+        }
+    }
+}
+//# sourceMappingURL=tmdb.service.js.map

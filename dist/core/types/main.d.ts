@@ -78,7 +78,7 @@ export interface Diagnostic {
     field: string;
     severity: 'info' | 'warning' | 'error';
 }
-export type DiagnosticCode = 'QUALITY_INFERRED' | 'LANGUAGE_INFERRED' | 'TYPE_INFERRED' | 'SUBTITLE_LABEL_INFERRED' | 'PROVIDER_ERROR' | 'PARTIAL_SCRAPE';
+export type DiagnosticCode = 'QUALITY_INFERRED' | 'LANGUAGE_INFERRED' | 'TYPE_INFERRED' | 'SUBTITLE_LABEL_INFERRED' | 'PROVIDER_ERROR' | 'PROVIDER_NO_RESULTS' | 'PROVIDER_UNAVAILABLE' | 'UNSUPPORTED_CONTENT' | 'INVALID_PROXY_DATA' | 'SOURCE_VALIDATION_ERROR' | 'PARTIAL_SCRAPE';
 export interface HealthResponse {
     name: string;
     version: string;

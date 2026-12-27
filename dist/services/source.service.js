@@ -1,6 +1,19 @@
 import { createTMDBValidator } from '../middleware/validation.js';
 import { OMSSErrors } from '../core/errors.js';
 import { ProxyService } from './proxy.service.js';
+function sanitizeDiagnosticMessage(message) {
+    return message
+        .replace(/https?:\/\/[^\s"'<>]+/gi, '[upstream URL]')
+        .replace(/((?:token|access_token|api[_-]?key|secret|signature|sig|authorization|cookie|password)\s*[=:]\s*)[^\s&,;]+/gi, '$1[REDACTED]')
+        .replace(/Bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
+        .slice(0, 400);
+}
+function publicDiagnostics(diagnostics) {
+    return diagnostics.map((diagnostic) => ({
+        ...diagnostic,
+        message: sanitizeDiagnosticMessage(diagnostic.message),
+    }));
+}
 export class SourceService {
     registry;
     cache;
@@ -59,7 +72,9 @@ export class SourceService {
         const response = this.buildResponse(allResults);
         // Throw error if no sources found
         if (response.sources.length === 0) {
-            throw OMSSErrors.noSourcesAvailable(tmdbId, this.registry.getEnabledProviders().length);
+            const error = OMSSErrors.noSourcesAvailable(tmdbId, this.registry.getEnabledProviders().length);
+            error.details = { ...error.details, diagnostics: publicDiagnostics(response.diagnostics) };
+            throw error;
         }
         // Store responseId mapping
         this.storeResponseIdMapping(response.responseId, {
@@ -113,7 +128,9 @@ export class SourceService {
         const response = this.buildResponse(allResults);
         // Throw error if no sources found
         if (response.sources.length === 0) {
-            throw OMSSErrors.noSourcesAvailable(`${tmdbId}/S${season}E${episode}`, this.registry.getEnabledProviders().length);
+            const error = OMSSErrors.noSourcesAvailable(`${tmdbId}/S${season}E${episode}`, this.registry.getEnabledProviders().length);
+            error.details = { ...error.details, diagnostics: publicDiagnostics(response.diagnostics) };
+            throw error;
         }
         // Store responseId mapping
         this.storeResponseIdMapping(response.responseId, {
@@ -171,7 +188,7 @@ export class SourceService {
     }
     async validateSourceUrl(proxyData, timeoutMs = 3000) {
         if (process.env.INTERNAL_DEBUG === 'true') {
-            return true;
+            return { valid: true };
         }
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -181,13 +198,26 @@ export class SourceService {
                 headers: proxyData.headers ?? {},
                 signal: controller.signal,
             });
-            if (!res.ok)
-                return false;
+            if (!res.ok) {
+                await res.body?.cancel();
+                return { valid: false, reason: `HTTP_${res.status}` };
+            }
             await res.body?.cancel();
-            return true;
+            return { valid: true };
         }
-        catch {
-            return false;
+        catch (error) {
+            const cause = error instanceof Error && 'cause' in error ? error.cause : undefined;
+            const causeCode = cause && typeof cause === 'object' && 'code' in cause ? String(cause.code) : '';
+            if (error instanceof Error && error.name === 'AbortError') {
+                return { valid: false, reason: 'TIMEOUT' };
+            }
+            if (/CERT|TLS|SSL/i.test(causeCode)) {
+                return { valid: false, reason: 'TLS_ERROR' };
+            }
+            if (/ENOTFOUND|EAI_AGAIN|ENODATA/i.test(causeCode)) {
+                return { valid: false, reason: 'DNS_ERROR' };
+            }
+            return { valid: false, reason: causeCode ? `NETWORK_ERROR_${causeCode}` : 'NETWORK_ERROR' };
         }
         finally {
             clearTimeout(timeout);
@@ -200,10 +230,31 @@ export class SourceService {
         const providers = this.registry.getProviders();
         if (providers.length === 0) {
             console.warn('[SourceService] No providers registered');
-            return [];
+            return [{
+                    sources: [],
+                    subtitles: [],
+                    diagnostics: [{
+                            code: 'PROVIDER_UNAVAILABLE',
+                            message: 'No providers are registered',
+                            field: 'provider_registry',
+                            severity: 'error',
+                        }],
+                }];
         }
         // Filter providers by capability
         const supportedProviders = providers.filter((p) => p.capabilities.supportedContentTypes.includes(type === 'movie' ? 'movies' : 'tv')).filter((p) => p.enabled);
+        if (supportedProviders.length === 0) {
+            const enabledProviders = providers.filter((provider) => provider.enabled);
+            const code = enabledProviders.length === 0 ? 'PROVIDER_UNAVAILABLE' : 'UNSUPPORTED_CONTENT';
+            const message = enabledProviders.length === 0
+                ? 'No enabled providers are available'
+                : `No enabled provider supports ${type} content`;
+            return [{
+                    sources: [],
+                    subtitles: [],
+                    diagnostics: [{ code, message, field: type, severity: 'error' }],
+                }];
+        }
         console.log(`[SourceService] Fetching from ${supportedProviders.length} provider(s) ` + `(${providers.length - supportedProviders.length} filtered out)`);
         const promises = supportedProviders.map(async (provider) => {
             try {
@@ -215,26 +266,58 @@ export class SourceService {
                 else {
                     result = await provider.getTVSources(media);
                 }
+                if (result.sources.length === 0 && result.diagnostics.length === 0) {
+                    result.diagnostics.push({
+                        code: 'PROVIDER_NO_RESULTS',
+                        message: `Provider '${provider.name}' completed without returning a source`,
+                        field: 'source_discovery',
+                        severity: 'warning',
+                    });
+                }
                 if (process.env.NODE_ENV?.toLowerCase() !== 'test') {
                     // lightweight parallel validation
-                    const validatedSources = await Promise.allSettled(result.sources.map(async (source) => {
+                    const validationDiagnostics = [];
+                    const validatedSources = await Promise.all(result.sources.map(async (source) => {
                         try {
                             const urlObj = new URL(source.url);
                             const data = urlObj.searchParams.get('data');
-                            if (!data)
+                            if (!data) {
+                                validationDiagnostics.push({
+                                    code: 'INVALID_PROXY_DATA',
+                                    message: `Provider '${provider.name}' returned a source without proxy data`,
+                                    field: 'proxy_envelope',
+                                    severity: 'error',
+                                });
                                 return null;
+                            }
                             const proxyData = ProxyService.decodeProxyData(data);
-                            const isValid = await this.validateSourceUrl(proxyData);
-                            return isValid ? source : null;
+                            const validation = await this.validateSourceUrl(proxyData);
+                            if (!validation.valid) {
+                                validationDiagnostics.push({
+                                    code: 'SOURCE_VALIDATION_ERROR',
+                                    message: `Provider '${provider.name}' source preflight failed (${validation.reason})`,
+                                    field: 'upstream_preflight',
+                                    severity: 'error',
+                                });
+                                return null;
+                            }
+                            return source;
                         }
-                        catch {
+                        catch (error) {
+                            const reason = error && typeof error === 'object' && 'code' in error && error.code === 'INVALID_PARAMETER'
+                                ? 'proxy data could not be decoded'
+                                : 'proxy URL is invalid';
+                            validationDiagnostics.push({
+                                code: 'INVALID_PROXY_DATA',
+                                message: `Provider '${provider.name}' source ${reason}`,
+                                field: 'proxy_envelope',
+                                severity: 'error',
+                            });
                             return null;
                         }
                     }));
-                    result.sources = validatedSources
-                        .filter((r) => r.status === 'fulfilled')
-                        .map((r) => r.value)
-                        .filter(Boolean);
+                    result.sources = validatedSources.filter((source) => source !== null);
+                    result.diagnostics.push(...validationDiagnostics);
                 }
                 const duration = Date.now() - startTime;
                 console.log(`[SourceService] Provider '${provider.name}' returned ${result.sources.length} source(s) in ${duration}ms`);

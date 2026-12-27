@@ -257,6 +257,86 @@ describe('SourceService - diagnostic PARTIAL_SCRAPE', () => {
   })
 })
 
+describe('SourceService - no-source diagnostics', () => {
+  it('preserves the upstream preflight HTTP status when production validation rejects a source', async () => {
+    const originalNodeEnv = process.env.NODE_ENV
+    const originalFetch = globalThis.fetch
+    process.env.NODE_ENV = 'production'
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(null, { status: 403 })) as typeof fetch
+
+    const data = encodeURIComponent(JSON.stringify({ url: 'https://cdn.example.com/stream.m3u8' }))
+    const source = {
+      ...makeFakeSource(),
+      url: `https://kinora.example/v1/proxy?data=${data}`,
+    }
+    const { svc } = buildService({ sources: [source], subtitles: [], diagnostics: [] })
+
+    try {
+      await expect(svc.getMovieSources('12345')).rejects.toMatchObject({
+        code: 'NO_SOURCES_AVAILABLE',
+        details: {
+          diagnostics: [{
+            code: 'SOURCE_VALIDATION_ERROR',
+            field: 'upstream_preflight',
+            message: expect.stringContaining('HTTP_403'),
+          }],
+        },
+      })
+    } finally {
+      globalThis.fetch = originalFetch
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = originalNodeEnv
+    }
+  })
+
+  it('distinguishes a provider that completed with no sources', async () => {
+    const { svc } = buildService({ sources: [], subtitles: [], diagnostics: [] })
+
+    await expect(svc.getMovieSources('12345')).rejects.toMatchObject({
+      code: 'NO_SOURCES_AVAILABLE',
+      details: {
+        diagnostics: [{
+          code: 'PROVIDER_NO_RESULTS',
+          field: 'source_discovery',
+        }],
+      },
+    })
+  })
+
+  it('redacts upstream URLs and credentials from diagnostics returned with a 404', async () => {
+    const { svc } = buildService({
+      sources: [],
+      subtitles: [],
+      diagnostics: [{
+        code: 'PROVIDER_ERROR',
+        message: 'Request https://cdn.example.com/master.m3u8?token=do-not-return failed',
+        field: 'playlist',
+        severity: 'error',
+      }],
+    })
+
+    const error = await svc.getMovieSources('12345').catch((value) => value)
+    expect(error.details.diagnostics[0].message).not.toContain('cdn.example.com')
+    expect(error.details.diagnostics[0].message).not.toContain('do-not-return')
+    expect(error.details.diagnostics[0].message).toContain('[upstream URL]')
+  })
+
+  it('distinguishes unsupported content from provider extraction failure', async () => {
+    const registry = new ProviderRegistry()
+    const provider = new FakeProvider('movie-only', true)
+    ;(provider as any).capabilities = { supportedContentTypes: ['movies'] }
+    registry.register(provider)
+    const svc = new SourceService(registry, new MemoryCacheService(), makeTmdbService(), makeStremioService())
+
+    await expect(svc.getTVSources('12345', 1, 1)).rejects.toMatchObject({
+      code: 'NO_SOURCES_AVAILABLE',
+      details: {
+        diagnostics: [{ code: 'UNSUPPORTED_CONTENT', field: 'tv' }],
+      },
+    })
+  })
+})
+
 describe('SourceService - getMappingsCount / getMappingInfo', () => {
   it('tracks the mapping after a successful fetch', async () => {
     const { svc } = buildService()
